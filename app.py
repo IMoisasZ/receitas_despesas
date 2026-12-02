@@ -56,7 +56,7 @@ with st.sidebar:
     if empresa_id_import:
         arquivo = st.file_uploader(f"Planilha Excel ({empresa_nome_import})", type=["xlsx", "xls"])
 
-        if arquivo and st.button("Processar e Gravar no SQLite", type="primary", use_container_width=True):
+        if arquivo and st.button("Processar e Gravar", type="primary", use_container_width=True):
             with st.spinner("Substituindo base anterior e gravando novos lançamentos..."):
                 df_proc = processar_planilha_rateio(arquivo)
                 db.limpar_dados_empresa(empresa_id_import)
