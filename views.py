@@ -1,12 +1,15 @@
 import io
+import unicodedata
 import streamlit as st
 import pandas as pd
 import numpy as np
 import database as db
 from forecaster import METODOS_DISPONIVEIS, executar_previsao
+from relatorio_pdf import gerar_pdf_bytes, gerar_pdf_previsao_bytes, gerar_pdf_unificado_bytes
 from theme import COR_AZUL_PRINCIPAL, COR_LARANJA_PRINCIPAL
 from ui_components import (
     aplicar_cores_excel,
+    colorir_entrada_saida_styler,
     colorir_valores_styler,
     ordenar_creditos_no_final,
     renderizar_card_mensal,
@@ -14,7 +17,168 @@ from ui_components import (
 )
 
 
-def render_tab_ajustes(df_todos: pd.DataFrame, mask_pendentes_geral: pd.Series, qtd_pendentes_geral: int, todas_empresas_lista: list[str]):
+def _normalizar_texto(texto: object) -> str:
+    """Remove acentos, deixa em minúsculas e padroniza espaços para comparar nomes de métodos."""
+    if texto is None or (isinstance(texto, float) and np.isnan(texto)):
+        return ""
+    s = str(texto).strip().lower()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return " ".join(s.split())
+
+
+def _descrever_metodo(metodo: object) -> dict[str, str]:
+    """Retorna título, explicação simples, fórmula e observação sobre dados insuficientes."""
+    m = _normalizar_texto(metodo)
+    aviso_dados = (
+        "Atenção: alguns métodos podem apresentar valor R$ 0,00 quando não há quantidade suficiente "
+        "de informações ou meses com dados na janela histórica para gerar o cálculo."
+    )
+
+    if any(k in m for k in ("zero", "zerar", "nao recorrente", "não recorrente")):
+        return {
+            "titulo": str(metodo),
+            "explicacao": (
+                "Zera o valor projetado da categoria/subcategoria nos meses futuros, "
+                "independentemente do histórico. Útil para encerrar itens ou desconsiderar eventos pontuais."
+            ),
+            "formula": "Valor Base = R$ 0,00  |  Valor c/ Ajuste = R$ 0,00",
+            "aviso_dados": aviso_dados,
+        }
+    if "mediana" in m:
+        return {
+            "titulo": str(metodo),
+            "explicacao": (
+                "Ordena os valores mensais da própria categoria/subcategoria na janela histórica "
+                "do menor para o maior e pega o valor central (ou a média dos dois centrais se houver quantidade par). "
+                "Evita distorções por meses atípicos."
+            ),
+            "formula": "Valor Base = Mediana([Valor_m1, Valor_m2, ..., Valor_mn])  ×  (1 + Ajuste% / 100)",
+            "aviso_dados": aviso_dados,
+        }
+    if any(k in m for k in ("maximo", "máximo", "maior")):
+        return {
+            "titulo": str(metodo),
+            "explicacao": (
+                "Pega o maior valor mensal da própria categoria/subcategoria dentro da janela histórica escolhida. "
+                "Indicado para cenários de pico ou teto do valor da linha."
+            ),
+            "formula": "Valor Base = Máximo([Valor_m1, Valor_m2, ..., Valor_mn])  ×  (1 + Ajuste% / 100)",
+            "aviso_dados": aviso_dados,
+        }
+    if any(k in m for k in ("minimo", "mínimo", "menor")):
+        return {
+            "titulo": str(metodo),
+            "explicacao": (
+                "Pega o menor valor mensal da própria categoria/subcategoria dentro da janela histórica escolhida. "
+                "Indicado para cenários de piso ou menor valor observado da linha."
+            ),
+            "formula": "Valor Base = Mínimo([Valor_m1, Valor_m2, ..., Valor_mn])  ×  (1 + Ajuste% / 100)",
+            "aviso_dados": aviso_dados,
+        }
+    if any(k in m for k in ("ultimo", "último", "atual")):
+        return {
+            "titulo": str(metodo),
+            "explicacao": (
+                "Usa o valor da própria categoria/subcategoria no último mês da janela histórica "
+                "e aplica o percentual de ajuste definido."
+            ),
+            "formula": "Valor Base = Valor(Último Mês da Janela)  ×  (1 + Ajuste% / 100)",
+            "aviso_dados": aviso_dados,
+        }
+    if "media" in m or "média" in m or m == "":
+        return {
+            "titulo": str(metodo) if str(metodo).strip() else "Média",
+            "explicacao": (
+                "Soma os valores mensais da própria categoria/subcategoria na janela histórica "
+                "e divide pela quantidade de meses."
+            ),
+            "formula": "Valor Base = (Σ Valor_mensal) / Qtd_Meses  ×  (1 + Ajuste% / 100)",
+            "aviso_dados": aviso_dados,
+        }
+
+    return {
+        "titulo": str(metodo),
+        "explicacao": (
+            f"Aplica a regra do método '{metodo}' sobre o valor mensal da categoria/subcategoria "
+            "na janela histórica e multiplica pelo fator de ajuste percentual."
+        ),
+        "formula": "Valor Base = Método(Valor_mensal da Linha)  ×  (1 + Ajuste% / 100)",
+        "aviso_dados": aviso_dados,
+    }
+
+
+def _calcular_base_metodo_previa(
+    df_hist: pd.DataFrame,
+    meses_hist: list[str],
+    metodo: object,
+    preencher_meses_vazios: bool = True
+) -> tuple[float, int, str]:
+    """
+    Calcula o valor base mensal diretamente do valor da categoria/subcategoria
+    para o método escolhido.
+    Retorna: (valor_base, qtd_meses_com_lancamento, natureza_movimento)
+    """
+    if df_hist.empty or not meses_hist:
+        return 0.0, 0, "Sem dados"
+
+    df_janela = df_hist[df_hist["ano_mes"].isin(meses_hist)].copy()
+    if df_janela.empty:
+        return 0.0, 0, "Sem dados"
+
+    deb = pd.to_numeric(df_janela["debito"], errors="coerce").fillna(0.0)
+    cred = pd.to_numeric(df_janela["credito"], errors="coerce").fillna(0.0)
+
+    soma_deb = float(deb.sum())
+    soma_cred = float(cred.sum())
+
+    if soma_deb > 0 and soma_cred == 0:
+        df_janela["valor_linha"] = deb
+        natureza = "Saída (Débito)"
+    elif soma_cred > 0 and soma_deb == 0:
+        df_janela["valor_linha"] = cred
+        natureza = "Entrada (Crédito)"
+    else:
+        df_janela["valor_linha"] = np.where(deb > 0, deb, cred)
+        natureza = "Saída (Débito)" if soma_deb >= soma_cred else "Entrada (Crédito)"
+
+    serie_existente = df_janela.groupby("ano_mes")["valor_linha"].sum()
+    qtd_meses_ativos = int((serie_existente != 0).sum())
+
+    if preencher_meses_vazios:
+        serie = serie_existente.reindex(meses_hist, fill_value=0.0)
+    else:
+        serie = serie_existente[serie_existente.index.isin(meses_hist)]
+
+    serie = pd.to_numeric(serie, errors="coerce").dropna()
+    if serie.empty:
+        return 0.0, qtd_meses_ativos, natureza
+
+    m = _normalizar_texto(metodo)
+
+    if any(k in m for k in ("zero", "zerar", "nao recorrente", "não recorrente")):
+        return 0.0, qtd_meses_ativos, natureza
+    if "mediana" in m:
+        return float(np.median(serie.to_numpy(dtype=float))), qtd_meses_ativos, natureza
+    if any(k in m for k in ("maximo", "máximo", "maior")):
+        return float(np.max(serie.to_numpy(dtype=float))), qtd_meses_ativos, natureza
+    if any(k in m for k in ("minimo", "mínimo", "menor")):
+        return float(np.min(serie.to_numpy(dtype=float))), qtd_meses_ativos, natureza
+    if any(k in m for k in ("ultimo", "último", "atual")):
+        serie_ord = serie.sort_index()
+        return float(serie_ord.iloc[-1]), qtd_meses_ativos, natureza
+    if "media" in m or "média" in m or m == "":
+        return float(np.mean(serie.to_numpy(dtype=float))), qtd_meses_ativos, natureza
+
+    return float(np.mean(serie.to_numpy(dtype=float))), qtd_meses_ativos, natureza
+
+
+def render_tab_ajustes(
+    df_todos: pd.DataFrame,
+    mask_pendentes_geral: pd.Series,
+    qtd_pendentes_geral: int,
+    todas_empresas_lista: list[str]
+):
     if qtd_pendentes_geral == 0:
         st.success("Todos os lançamentos de todas as empresas possuem Categoria e Subcategoria preenchidas!")
         return
@@ -128,7 +292,11 @@ def render_tab_ajustes(df_todos: pd.DataFrame, mask_pendentes_geral: pd.Series, 
             st.rerun()
 
 
-def render_tab_cards(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_empresas_lista: list[str]):
+def render_tab_cards(
+    df_todos: pd.DataFrame,
+    qtd_pendentes_geral: int,
+    todas_empresas_lista: list[str]
+):
     if qtd_pendentes_geral > 0:
         st.warning("Conclua a classificação das categorias pendentes na Aba 1 para liberar os cards mensais.")
         return
@@ -186,7 +354,11 @@ def render_tab_cards(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_emp
                 )
 
 
-def render_tab_empresas(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_empresas_lista: list[str]):
+def render_tab_empresas(
+    df_todos: pd.DataFrame,
+    qtd_pendentes_geral: int,
+    todas_empresas_lista: list[str]
+):
     if qtd_pendentes_geral > 0:
         st.warning("Conclua a classificação das categorias pendentes na Aba 1 antes de analisar por empresa.")
         return
@@ -289,7 +461,11 @@ def render_tab_empresas(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_
     )
 
 
-def render_tab_resumo(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_empresas_lista: list[str]):
+def render_tab_resumo(
+    df_todos: pd.DataFrame,
+    qtd_pendentes_geral: int,
+    todas_empresas_lista: list[str]
+):
     if qtd_pendentes_geral > 0:
         st.warning("Conclua a classificação das categorias pendentes na Aba 1 para liberar o painel executivo.")
         return
@@ -299,7 +475,7 @@ def render_tab_resumo(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_em
     mes_ini_res = col_m1.selectbox("De (Ano/Mês):", meses_disp, index=0, key="res_ini")
     mes_fim_res = col_m2.selectbox("Até (Ano/Mês):", meses_disp, index=len(meses_disp) - 1, key="res_fim")
     with col_m3:
-        df_res_escopo, mostrar_col_emp_res, _, titulo_escopo_res = seletor_escopo_empresa(
+        df_res_escopo, mostrar_col_emp_res, sufixo_res_emp, titulo_escopo_res = seletor_escopo_empresa(
             df_todos, todas_empresas_lista, key_prefix="aba_resumo"
         )
 
@@ -309,6 +485,31 @@ def render_tab_resumo(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_em
         (df_res_escopo["ano_mes"] >= mes_ini_res) & (df_res_escopo["ano_mes"] <= mes_fim_res)
     ].copy()
     df_kpi["saldo"] = df_kpi["credito"] - df_kpi["debito"]
+
+    df_prev_sessao = st.session_state.get("df_previsao_atual")
+    try:
+        pdf_bytes, indicadores_pdf = gerar_pdf_bytes(
+            df_periodo=df_kpi,
+            titulo_escopo=titulo_escopo_res,
+            periodo_label=f"{mes_ini_res} a {mes_fim_res}",
+            df_prev=None,
+        )
+        st.download_button(
+            label="Exportar Relatório Executivo e Indicadores em PDF (.pdf)",
+            data=pdf_bytes,
+            file_name=f"relatorio_executivo_{sufixo_res_emp}_{mes_ini_res}_a_{mes_fim_res}.pdf",
+            mime="application/pdf",
+            type="primary",
+            key=f"btn_pdf_resumo_{sufixo_res_emp}_{mes_ini_res}_{mes_fim_res}",
+        )
+    except Exception as e:
+        st.error(f"Não foi possível gerar o PDF agora: {e}")
+        indicadores_pdf = {
+            "indice_cobertura": 0.0,
+            "volatilidade_saldo": 0.0,
+            "concentracao_top5_saidas_pct": 0.0,
+            "concentracao_top5_entradas_pct": 0.0,
+        }
 
     total_entradas = df_kpi["credito"].sum()
     total_saidas = df_kpi["debito"].sum()
@@ -332,6 +533,12 @@ def render_tab_resumo(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_em
     m1.metric("Média Mensal de Entradas", f"R$ {media_mensal_entradas:,.2f}")
     m2.metric("Média Mensal de Saídas", f"R$ {media_mensal_saidas:,.2f}")
     m3.metric("Resultado Médio Mensal", f"R$ {(saldo_liquido / qtd_meses):,.2f}")
+
+    ind1, ind2, ind3, ind4 = st.columns(4)
+    ind1.metric("Índice de Cobertura (Ent/Saí)", f"{indicadores_pdf['indice_cobertura']:.2f}x")
+    ind2.metric("Volatilidade Saldo Mensal", f"R$ {indicadores_pdf['volatilidade_saldo']:,.2f}")
+    ind3.metric("Concentração Top 5 Saídas", f"{indicadores_pdf['concentracao_top5_saidas_pct']:.1f}%")
+    ind4.metric("Concentração Top 5 Entradas", f"{indicadores_pdf['concentracao_top5_entradas_pct']:.1f}%")
 
     st.divider()
 
@@ -416,7 +623,11 @@ def render_tab_resumo(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_em
     )
 
 
-def render_tab_relatorio(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_empresas_lista: list[str]):
+def render_tab_relatorio(
+    df_todos: pd.DataFrame,
+    qtd_pendentes_geral: int,
+    todas_empresas_lista: list[str]
+):
     if qtd_pendentes_geral > 0:
         st.warning(
             f"Atenção: Ainda restam **{qtd_pendentes_geral} lançamentos sem classificação** na Aba 1. "
@@ -429,7 +640,7 @@ def render_tab_relatorio(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas
     meses_rel_disp = sorted(df_todos["ano_mes"].unique().tolist())
     col_r1, col_r2, col_r3 = st.columns([2, 1, 1])
     with col_r1:
-        df_rel_escopo, mostrar_col_emp_rel, sufixo_rel_emp, _ = seletor_escopo_empresa(
+        df_rel_escopo, mostrar_col_emp_rel, sufixo_rel_emp, titulo_escopo_rel = seletor_escopo_empresa(
             df_todos, todas_empresas_lista, key_prefix="aba_relatorio"
         )
     rel_ini = col_r2.selectbox("Início Período:", meses_rel_disp, index=0, key="rel_ini")
@@ -500,15 +711,40 @@ def render_tab_relatorio(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas
         tabela_apenas_cat.to_excel(writer, sheet_name="Resumo_Por_Categoria")
         aplicar_cores_excel(writer, "Resumo_Por_Categoria")
 
-    st.download_button(
+    col_dl1, col_dl2 = st.columns(2)
+    col_dl1.download_button(
         label=f"Baixar Relatório Realizado ({rel_ini} a {rel_fim}) em Excel (.xlsx)",
         data=buffer.getvalue(),
         file_name=f"relatorio_realizado_{sufixo_rel_emp}_{rel_ini}_a_{rel_fim}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+        key=f"btn_xlsx_rel_{sufixo_rel_emp}_{rel_ini}_{rel_fim}",
     )
 
+    try:
+        pdf_rel_bytes, _ = gerar_pdf_bytes(
+            df_periodo=df_rel,
+            titulo_escopo=titulo_escopo_rel,
+            periodo_label=f"{rel_ini} a {rel_fim}",
+            df_prev=None,
+        )
+        col_dl2.download_button(
+            label=f"Baixar Relatório Gerencial + Indicadores ({rel_ini} a {rel_fim}) em PDF (.pdf)",
+            data=pdf_rel_bytes,
+            file_name=f"relatorio_gerencial_{sufixo_rel_emp}_{rel_ini}_a_{rel_fim}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+            key=f"btn_pdf_rel_{sufixo_rel_emp}_{rel_ini}_{rel_fim}",
+        )
+    except Exception as e:
+        col_dl2.error(f"Erro ao gerar PDF: {e}")
 
-def render_tab_favorecido(df_todos: pd.DataFrame, qtd_pendentes_geral: int, todas_empresas_lista: list[str]):
+
+def render_tab_favorecido(
+    df_todos: pd.DataFrame,
+    qtd_pendentes_geral: int,
+    todas_empresas_lista: list[str]
+):
     """Aba 6: Análise unificada de Favorecidos (Fornecedores e Clientes)."""
     if qtd_pendentes_geral > 0:
         st.warning("Conclua a classificação das categorias pendentes na Aba 1 para liberar a análise por favorecido.")
@@ -635,27 +871,76 @@ def render_tab_favorecido(df_todos: pd.DataFrame, qtd_pendentes_geral: int, toda
             )
 
 
-def render_tab_previsao(df_todos: pd.DataFrame, empresas_df: pd.DataFrame, qtd_pendentes_geral: int, todas_empresas_lista: list[str]):
+def render_tab_previsao(
+    df_todos: pd.DataFrame,
+    empresas_df: pd.DataFrame,
+    qtd_pendentes_geral: int,
+    todas_empresas_lista: list[str]
+):
     if qtd_pendentes_geral > 0:
         st.warning("Conclua a classificação das categorias pendentes na Aba 1 antes de configurar as previsões.")
         return
 
     st.subheader("Configuração de Parâmetros e Janelas de Previsão")
 
-    df_prev_escopo, mostrar_col_emp_prev, sufixo_prev_emp, _ = seletor_escopo_empresa(
+    df_prev_escopo, mostrar_col_emp_prev, sufixo_prev_emp, titulo_escopo_prev = seletor_escopo_empresa(
         df_todos, todas_empresas_lista, key_prefix="aba_previsao"
     )
     empresas_no_escopo_prev = sorted(df_prev_escopo["empresa"].unique().tolist())
     meses_disponiveis = sorted(df_prev_escopo["ano_mes"].unique().tolist())
 
     col_p1, col_p2, col_p3, col_p4 = st.columns(4)
-    hist_inicio = col_p1.selectbox("Início Base Histórica:", meses_disponiveis, index=0)
-    hist_fim = col_p2.selectbox("Fim Base Histórica:", meses_disponiveis, index=len(meses_disponiveis) - 1)
+    hist_inicio = col_p1.selectbox("Início Base Histórica:", meses_disponiveis, index=0, key="prev_hist_ini")
+    hist_fim = col_p2.selectbox("Fim Base Histórica:", meses_disponiveis, index=len(meses_disponiveis) - 1, key="prev_hist_fim")
 
-    prev_inicio = col_p3.text_input("Início Previsão (AAAA-MM):", value="2026-11")
-    prev_fim = col_p4.text_input("Fim Previsão (AAAA-MM):", value="2027-04")
+    prev_inicio = col_p3.text_input("Início Previsão (AAAA-MM):", value="2026-11", key="prev_ini_txt")
+    prev_fim = col_p4.text_input("Fim Previsão (AAAA-MM):", value="2027-04", key="prev_fim_txt")
 
     st.markdown("#### Método de Cálculo por Categoria / Subcategoria")
+
+    opcoes_metodo_global = ["Personalizado (manter por linha)"] + list(METODOS_DISPONIVEIS)
+    metodo_global_key = f"metodo_global_{sufixo_prev_emp}_{hist_inicio}_{hist_fim}"
+    ultimo_metodo_key = f"ultimo_metodo_global_{sufixo_prev_emp}_{hist_inicio}_{hist_fim}"
+    versao_editor_key = f"versao_editor_regras_{sufixo_prev_emp}_{hist_inicio}_{hist_fim}"
+
+    if versao_editor_key not in st.session_state:
+        st.session_state[versao_editor_key] = 0
+
+    col_mg1, col_mg2 = st.columns([2, 2], vertical_alignment="bottom")
+    metodo_global_sel = col_mg1.selectbox(
+        "Aplicar método a todas as linhas (e ajustar itens específicos abaixo):",
+        opcoes_metodo_global,
+        index=0,
+        key=metodo_global_key,
+        help="Ao escolher um método aqui, todas as linhas da grade abaixo mudam na hora. Depois você pode editar linhas específicas ou o Ajuste (%) de cada uma."
+    )
+    preencher_zeros = col_mg2.checkbox(
+        "Considerar meses sem lançamento como R$ 0",
+        value=True,
+        key="chk_preencher_zeros_previa",
+        help="Marque para incluir meses sem movimentação como 0 na série histórica; desmarque para calcular apenas sobre os meses com lançamento."
+    )
+
+    ultimo_metodo = st.session_state.get(ultimo_metodo_key, "Personalizado (manter por linha)")
+    if metodo_global_sel != ultimo_metodo:
+        st.session_state[ultimo_metodo_key] = metodo_global_sel
+        if metodo_global_sel != "Personalizado (manter por linha)":
+            st.session_state[versao_editor_key] += 1
+
+    if metodo_global_sel != "Personalizado (manter por linha)":
+        info_metodo = _descrever_metodo(metodo_global_sel)
+        with st.container(border=True):
+            st.markdown(
+                f"**Como funciona — {info_metodo['titulo']}**  \n"
+                f"{info_metodo['explicacao']}  \n"
+                f"**Cálculo:** `{info_metodo['formula']}`"
+            )
+            st.warning(info_metodo["aviso_dados"])
+
+    df_hist_janela = df_prev_escopo[
+        (df_prev_escopo["ano_mes"] >= hist_inicio) & (df_prev_escopo["ano_mes"] <= hist_fim)
+    ].copy()
+    meses_hist_janela = sorted(df_hist_janela["ano_mes"].unique().tolist())
 
     lista_regras_empresas = []
     for emp_nome in empresas_no_escopo_prev:
@@ -678,19 +963,154 @@ def render_tab_previsao(df_todos: pd.DataFrame, empresas_df: pd.DataFrame, qtd_p
     df_regras_todas = pd.concat(lista_regras_empresas, ignore_index=True)
 
     if mostrar_col_emp_prev:
-        df_regras_ui = df_regras_todas[["empresa", "categoria", "subcategoria", "metodo", "fator_ajuste"]].copy()
-        disabled_cols = ["empresa", "categoria", "subcategoria"]
+        df_regras_base = df_regras_todas[["empresa", "categoria", "subcategoria", "metodo", "fator_ajuste"]].copy()
+        disabled_cols = ["empresa", "categoria", "subcategoria", "tipo_mov"]
+        cols_ui = ["empresa", "categoria", "subcategoria", "tipo_mov", "metodo", "ajuste_pct"]
     else:
-        df_regras_ui = (
+        df_regras_base = (
             df_regras_todas[["categoria", "subcategoria", "metodo", "fator_ajuste"]]
             .drop_duplicates(subset=["categoria", "subcategoria"])
             .sort_values(["categoria", "subcategoria"])
             .reset_index(drop=True)
         )
-        disabled_cols = ["categoria", "subcategoria"]
+        disabled_cols = ["categoria", "subcategoria", "tipo_mov"]
+        cols_ui = ["categoria", "subcategoria", "tipo_mov", "metodo", "ajuste_pct"]
+
+    tipos_mov = []
+    for _, row in df_regras_base.iterrows():
+        if mostrar_col_emp_prev:
+            sub_m = df_prev_escopo[
+                (df_prev_escopo["empresa"] == row["empresa"])
+                & (df_prev_escopo["categoria"] == row["categoria"])
+                & (df_prev_escopo["subcategoria"] == row["subcategoria"])
+            ]
+        else:
+            sub_m = df_prev_escopo[
+                (df_prev_escopo["categoria"] == row["categoria"])
+                & (df_prev_escopo["subcategoria"] == row["subcategoria"])
+            ]
+        s_cred = float(pd.to_numeric(sub_m["credito"], errors="coerce").fillna(0.0).sum())
+        s_deb = float(pd.to_numeric(sub_m["debito"], errors="coerce").fillna(0.0).sum())
+        tipos_mov.append("Entrada (Crédito)" if s_cred > s_deb else "Saída (Débito)")
+
+    df_regras_base["tipo_mov"] = tipos_mov
+
+    if metodo_global_sel != "Personalizado (manter por linha)":
+        df_regras_base["metodo"] = metodo_global_sel
+
+    df_regras_base["ajuste_pct"] = np.round(((df_regras_base["fator_ajuste"] - 1.0) * 100.0).clip(lower=-100.0), 2)
+
+    regras_mestre_key = f"regras_mestre_{sufixo_prev_emp}_{hist_inicio}_{hist_fim}"
+    prev_editor_key_ref = f"prev_editor_key_ref_{sufixo_prev_emp}_{hist_inicio}_{hist_fim}"
+
+    def _montar_chave_linha(df_in: pd.DataFrame) -> pd.Series:
+        if mostrar_col_emp_prev:
+            return (
+                df_in["empresa"].astype(str)
+                + "||"
+                + df_in["categoria"].astype(str)
+                + "||"
+                + df_in["subcategoria"].astype(str)
+            )
+        return df_in["categoria"].astype(str) + "||" + df_in["subcategoria"].astype(str)
+
+    # Se o método global foi alterado, reseta a base mestre para aplicar o método global
+    if metodo_global_sel != "Personalizado (manter por linha)" and st.session_state.get(f"aplicou_global_{metodo_global_key}") != metodo_global_sel:
+        st.session_state[regras_mestre_key] = df_regras_base.copy()
+        st.session_state[f"aplicou_global_{metodo_global_key}"] = metodo_global_sel
+    elif metodo_global_sel == "Personalizado (manter por linha)":
+        st.session_state.pop(f"aplicou_global_{metodo_global_key}", None)
+        if regras_mestre_key not in st.session_state:
+            st.session_state[regras_mestre_key] = df_regras_base.copy()
+        else:
+            # Sincroniza novas linhas caso o escopo/janela tenha mudado, preservando edições existentes
+            mestre_ant = st.session_state[regras_mestre_key].copy()
+            mestre_ant["_k"] = _montar_chave_linha(mestre_ant)
+            base_nova = df_regras_base.copy()
+            base_nova["_k"] = _montar_chave_linha(base_nova)
+            mapa_met = dict(zip(mestre_ant["_k"], mestre_ant["metodo"]))
+            mapa_adj = dict(zip(mestre_ant["_k"], mestre_ant["ajuste_pct"]))
+            base_nova["metodo"] = base_nova["_k"].map(mapa_met).fillna(base_nova["metodo"])
+            base_nova["ajuste_pct"] = base_nova["_k"].map(mapa_adj).fillna(base_nova["ajuste_pct"])
+            st.session_state[regras_mestre_key] = base_nova.drop(columns=["_k"]).reset_index(drop=True)
+
+    # Captura edições feitas no editor anterior antes de aplicar o novo filtro
+    old_ed_key = st.session_state.get(prev_editor_key_ref)
+    if old_ed_key and old_ed_key in st.session_state:
+        estado_ed = st.session_state[old_ed_key]
+        mestre_atual = st.session_state[regras_mestre_key].copy()
+        mestre_atual["_k"] = _montar_chave_linha(mestre_atual)
+
+        # st.data_editor armazena alterações em dict com 'edited_rows' quando key é usada
+        if isinstance(estado_ed, dict) and "edited_rows" in estado_ed:
+            ult_flt_df = st.session_state.get(f"ult_flt_df_{old_ed_key}")
+            if ult_flt_df is not None and not ult_flt_df.empty:
+                ult_flt_df = ult_flt_df.copy()
+                ult_flt_df["_k"] = _montar_chave_linha(ult_flt_df)
+                for r_idx_str, changes in estado_ed.get("edited_rows", {}).items():
+                    r_idx = int(r_idx_str)
+                    if 0 <= r_idx < len(ult_flt_df):
+                        k_val = ult_flt_df.iloc[r_idx]["_k"]
+                        mask_m = mestre_atual["_k"] == k_val
+                        if "metodo" in changes:
+                            mestre_atual.loc[mask_m, "metodo"] = changes["metodo"]
+                        if "ajuste_pct" in changes:
+                            mestre_atual.loc[mask_m, "ajuste_pct"] = changes["ajuste_pct"]
+                st.session_state[regras_mestre_key] = mestre_atual.drop(columns=["_k"]).reset_index(drop=True)
+
+    df_regras_trabalho = st.session_state[regras_mestre_key].copy()
+
+    def _limpar_filtros_prev():
+        st.session_state["flt_prev_cat"] = "Todas"
+        st.session_state["flt_prev_sub"] = "Todas"
+
+    st.markdown("**Filtro rápido para lançar métodos/ajustes avulsos:**")
+    col_flt1, col_flt2, col_flt3 = st.columns([2, 2, 1], vertical_alignment="bottom")
+    cats_disp_flt = ["Todas"] + sorted(df_regras_trabalho["categoria"].dropna().unique().tolist())
+    cat_flt_sel = col_flt1.selectbox("Filtrar Categoria:", cats_disp_flt, key="flt_prev_cat")
+
+    if cat_flt_sel != "Todas":
+        subs_disp_flt = ["Todas"] + sorted(
+            df_regras_trabalho.loc[df_regras_trabalho["categoria"] == cat_flt_sel, "subcategoria"].dropna().unique().tolist()
+        )
+    else:
+        subs_disp_flt = ["Todas"] + sorted(df_regras_trabalho["subcategoria"].dropna().unique().tolist())
+
+    if st.session_state.get("flt_prev_sub") not in subs_disp_flt:
+        st.session_state["flt_prev_sub"] = "Todas"
+
+    sub_flt_sel = col_flt2.selectbox("Filtrar Subcategoria:", subs_disp_flt, key="flt_prev_sub")
+
+    col_flt3.button(
+        "Limpar Filtros",
+        use_container_width=True,
+        key="btn_limpar_flt_prev",
+        on_click=_limpar_filtros_prev,
+    )
+
+    df_regras_filtrado = df_regras_trabalho.copy()
+    if cat_flt_sel != "Todas":
+        df_regras_filtrado = df_regras_filtrado[df_regras_filtrado["categoria"] == cat_flt_sel]
+    if sub_flt_sel != "Todas":
+        df_regras_filtrado = df_regras_filtrado[df_regras_filtrado["subcategoria"] == sub_flt_sel]
+    df_regras_filtrado = df_regras_filtrado.reset_index(drop=True)
+
+    st.caption(
+        f"Mostrando **{len(df_regras_filtrado)}** de {len(df_regras_trabalho)} linhas. "
+        "As alterações feitas antes de trocar o filtro são mantidas até você clicar em **Salvar Premissas e Calcular Previsão**. "
+        "Use **Ajuste (%)** positivo (ex.: `10` ou `200`) para aumentar, ou negativo até **`-100`** "
+        "(ex.: `-15` para reduzir 15% ou `-100` para zerar o valor projetado)."
+    )
+
+    editor_key = (
+        f"editor_regras_{sufixo_prev_emp}_{hist_inicio}_{hist_fim}_{cat_flt_sel}_{sub_flt_sel}"
+        f"_v{st.session_state[versao_editor_key]}"
+    )
+    st.session_state[prev_editor_key_ref] = editor_key
+    st.session_state[f"ult_flt_df_{editor_key}"] = df_regras_filtrado[cols_ui].copy()
 
     df_regras_edit = st.data_editor(
-        df_regras_ui,
+        df_regras_filtrado[cols_ui],
         use_container_width=True,
         hide_index=True,
         disabled=disabled_cols,
@@ -698,21 +1118,103 @@ def render_tab_previsao(df_todos: pd.DataFrame, empresas_df: pd.DataFrame, qtd_p
             "empresa": st.column_config.TextColumn("Empresa"),
             "categoria": st.column_config.TextColumn("Categoria"),
             "subcategoria": st.column_config.TextColumn("Subcategoria"),
+            "tipo_mov": st.column_config.TextColumn("Tipo"),
             "metodo": st.column_config.SelectboxColumn(
                 "Método de Cálculo",
                 options=METODOS_DISPONIVEIS,
                 required=True
             ),
-            "fator_ajuste": st.column_config.NumberColumn(
-                "Fator Multiplicador (ex: 1.05 = +5%)",
-                min_value=0.0,
-                max_value=10.0,
-                step=0.01,
-                format="%.2f"
-            )
+            "ajuste_pct": st.column_config.NumberColumn(
+                "Ajuste (%)",
+                min_value=-100.0,
+                max_value=500.0,
+                step=1.0,
+                format="%.1f",
+                help="Digite -15 para reduzir 15%, -100 para zerar, ou 10 para aumentar 10%."
+            ),
         },
-        key=f"editor_regras_{sufixo_prev_emp}"
+        key=editor_key
     )
+
+    # Atualiza a base mestre com o retorno imediato do editor atual
+    mestre_pos = st.session_state[regras_mestre_key].copy()
+    mestre_pos["_k"] = _montar_chave_linha(mestre_pos)
+    edit_pos = df_regras_edit.copy()
+    edit_pos["_k"] = _montar_chave_linha(edit_pos)
+    mapa_met_pos = dict(zip(edit_pos["_k"], edit_pos["metodo"]))
+    mapa_adj_pos = dict(zip(edit_pos["_k"], edit_pos["ajuste_pct"]))
+    mestre_pos["metodo"] = mestre_pos["_k"].map(mapa_met_pos).fillna(mestre_pos["metodo"])
+    mestre_pos["ajuste_pct"] = mestre_pos["_k"].map(mapa_adj_pos).fillna(mestre_pos["ajuste_pct"])
+    st.session_state[regras_mestre_key] = mestre_pos.drop(columns=["_k"]).reset_index(drop=True)
+
+    df_previa_linhas = df_regras_edit.copy()
+    valores_metodo = []
+    valores_ajustados = []
+    meses_ativos_lista = []
+    sinais_mov = []
+
+    for _, row in df_previa_linhas.iterrows():
+        if mostrar_col_emp_prev:
+            sub_hist = df_hist_janela[
+                (df_hist_janela["empresa"] == row["empresa"])
+                & (df_hist_janela["categoria"] == row["categoria"])
+                & (df_hist_janela["subcategoria"] == row["subcategoria"])
+            ]
+        else:
+            sub_hist = df_hist_janela[
+                (df_hist_janela["categoria"] == row["categoria"])
+                & (df_hist_janela["subcategoria"] == row["subcategoria"])
+            ]
+
+        v_base, qtd_m_ativos, natureza_linha = _calcular_base_metodo_previa(
+            sub_hist, meses_hist_janela, row["metodo"], preencher_meses_vazios=preencher_zeros
+        )
+        pct_num = pd.to_numeric(row["ajuste_pct"], errors="coerce")
+        pct_val = max(-100.0, float(0.0 if pd.isna(pct_num) else pct_num))
+        fator_linha = max(0.0, 1.0 + (pct_val / 100.0))
+
+        sinal = -1.0 if "Saída" in natureza_linha else 1.0
+        valores_metodo.append(v_base * sinal)
+        valores_ajustados.append(v_base * fator_linha * sinal)
+        meses_ativos_lista.append(qtd_m_ativos)
+        sinais_mov.append(natureza_linha)
+
+    df_previa_linhas["Natureza"] = sinais_mov
+    df_previa_linhas["Meses c/ Dados"] = meses_ativos_lista
+    df_previa_linhas["Valor Método (R$/mês)"] = valores_metodo
+    df_previa_linhas["Valor c/ Ajuste (R$/mês)"] = valores_ajustados
+
+    with st.expander("Prévia em Tempo Real dos Valores Calculados (atualiza ao editar acima)", expanded=True):
+        cols_previa_exib = (
+            [
+                "empresa", "categoria", "subcategoria", "Natureza", "metodo",
+                "Meses c/ Dados", "Valor Método (R$/mês)", "ajuste_pct", "Valor c/ Ajuste (R$/mês)"
+            ]
+            if mostrar_col_emp_prev
+            else [
+                "categoria", "subcategoria", "Natureza", "metodo",
+                "Meses c/ Dados", "Valor Método (R$/mês)", "ajuste_pct", "Valor c/ Ajuste (R$/mês)"
+            ]
+        )
+        st.dataframe(
+            df_previa_linhas[cols_previa_exib]
+            .rename(columns={
+                "empresa": "Empresa",
+                "categoria": "Categoria",
+                "subcategoria": "Subcategoria",
+                "metodo": "Método",
+                "ajuste_pct": "Ajuste (%)",
+            })
+            .style.format({
+                "Meses c/ Dados": "{:d}",
+                "Valor Método (R$/mês)": "R$ {:,.2f}",
+                "Ajuste (%)": "{:+.1f}%",
+                "Valor c/ Ajuste (R$/mês)": "R$ {:,.2f}",
+            })
+            .map(colorir_entrada_saida_styler, subset=["Valor Método (R$/mês)", "Valor c/ Ajuste (R$/mês)"]),
+            use_container_width=True,
+            hide_index=True,
+        )
 
     if st.button("Salvar Premissas e Calcular Previsão", type="primary"):
         if hist_inicio > hist_fim:
@@ -720,17 +1222,34 @@ def render_tab_previsao(df_todos: pd.DataFrame, empresas_df: pd.DataFrame, qtd_p
         elif prev_inicio > prev_fim:
             st.error("O mês inicial da previsão deve ser menor ou igual ao mês final.")
         else:
+            df_regras_merge = df_regras_base.copy()
+            pct_series_edit = pd.to_numeric(df_regras_edit["ajuste_pct"], errors="coerce").fillna(0.0).clip(lower=-100.0)
+            df_regras_edit_prep = df_regras_edit.copy()
+            df_regras_edit_prep["fator_ajuste_novo"] = np.round((1.0 + (pct_series_edit / 100.0)).clip(lower=0.0), 6)
+            df_regras_edit_prep["metodo_novo"] = df_regras_edit_prep["metodo"]
+
+            chaves_merge = ["empresa", "categoria", "subcategoria"] if mostrar_col_emp_prev else ["categoria", "subcategoria"]
+            df_salvar = df_regras_merge.merge(
+                df_regras_edit_prep[chaves_merge + ["metodo_novo", "fator_ajuste_novo"]],
+                on=chaves_merge,
+                how="left"
+            )
+            df_salvar["metodo"] = df_salvar["metodo_novo"].fillna(df_salvar["metodo"])
+            df_salvar["fator_ajuste"] = df_salvar["fator_ajuste_novo"].fillna(df_salvar["fator_ajuste"])
+
             resultados_empresas = []
             for emp_nome in empresas_no_escopo_prev:
                 emp_id_loop = int(empresas_df.loc[empresas_df["nome"] == emp_nome, "id"].iloc[0])
                 df_lanc_emp = df_prev_escopo[df_prev_escopo["empresa"] == emp_nome]
 
                 if mostrar_col_emp_prev:
-                    regras_emp_salvar = df_regras_edit[df_regras_edit["empresa"] == emp_nome][
+                    regras_emp_salvar = df_salvar[df_salvar["empresa"] == emp_nome][
                         ["categoria", "subcategoria", "metodo", "fator_ajuste"]
                     ].copy()
                 else:
-                    regras_emp_salvar = df_regras_edit.copy()
+                    regras_emp_salvar = df_salvar[
+                        ["categoria", "subcategoria", "metodo", "fator_ajuste"]
+                    ].copy()
 
                 db.salvar_config_previsao(emp_id_loop, regras_emp_salvar)
                 df_prev_emp = executar_previsao(
@@ -740,7 +1259,14 @@ def render_tab_previsao(df_todos: pd.DataFrame, empresas_df: pd.DataFrame, qtd_p
                 resultados_empresas.append(df_prev_emp)
 
             st.session_state["df_previsao_atual"] = pd.concat(resultados_empresas, ignore_index=True)
-            st.success("Previsão gerada com sucesso!")
+            st.session_state["msg_prev_salva"] = True
+            st.session_state.pop(editor_key, None)
+            st.session_state.pop(regras_mestre_key, None)
+            st.session_state[ultimo_metodo_key] = "Personalizado (manter por linha)"
+            st.rerun()
+
+    if st.session_state.pop("msg_prev_salva", False):
+        st.success("Premissas salvas no banco e previsão recalculada com sucesso!")
 
     if "df_previsao_atual" not in st.session_state:
         return
@@ -838,7 +1364,7 @@ def render_tab_previsao(df_todos: pd.DataFrame, empresas_df: pd.DataFrame, qtd_p
     )
 
     st.dataframe(
-        pivot_prev.style.format("R$ {:,.2f}").map(colorir_valores_styler),
+        pivot_prev.style.format("R$ {:,.2f}").map(colorir_entrada_saida_styler),
         use_container_width=True,
         height=500
     )
@@ -866,20 +1392,47 @@ def render_tab_previsao(df_todos: pd.DataFrame, empresas_df: pd.DataFrame, qtd_p
         df_prev_export_det.to_excel(writer, sheet_name="Base_Detalhada", index=False)
         aplicar_cores_excel(writer, "Base_Detalhada")
 
-    st.download_button(
+    col_prev_dl1, col_prev_dl2 = st.columns(2)
+    col_prev_dl1.download_button(
         label="Exportar Somente Previsão para Excel (.xlsx)",
         data=buf_prev.getvalue(),
         file_name=f"previsao_financeira_{sufixo_prev_emp}_{prev_inicio}_a_{prev_fim}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+        key=f"btn_xlsx_prev_{sufixo_prev_emp}_{prev_inicio}_{prev_fim}",
     )
+
+    try:
+        pdf_prev_bytes, _ = gerar_pdf_previsao_bytes(
+            df_prev=df_prev,
+            titulo_escopo=titulo_escopo_prev,
+            periodo_label=f"{prev_inicio} a {prev_fim}",
+            df_hist_ref=df_prev_escopo,
+        )
+        col_prev_dl2.download_button(
+            label="Exportar Relatório Executivo de Previsão em PDF (.pdf)",
+            data=pdf_prev_bytes,
+            file_name=f"relatorio_previsao_{sufixo_prev_emp}_{prev_inicio}_a_{prev_fim}.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+            key=f"btn_pdf_prev_{sufixo_prev_emp}_{prev_inicio}_{prev_fim}",
+        )
+    except Exception as e:
+        col_prev_dl2.error(f"Erro ao gerar PDF de previsão: {e}")
 
     # Exportação Unificada: Realizado + Previsão
     st.divider()
     st.subheader("Exportação Unificada (Período Realizado + Período Previsto)")
 
+    default_real_ini = "2026-01" if "2026-01" in meses_disponiveis else (meses_disponiveis[0] if meses_disponiveis else "")
+    default_real_fim = "2026-10" if "2026-10" in meses_disponiveis else (meses_disponiveis[-1] if meses_disponiveis else "")
+    idx_real_ini = meses_disponiveis.index(default_real_ini) if default_real_ini in meses_disponiveis else 0
+    idx_real_fim = meses_disponiveis.index(default_real_fim) if default_real_fim in meses_disponiveis else max(len(meses_disponiveis) - 1, 0)
+
     cu1, cu2, cu3 = st.columns([1.5, 1.5, 2])
-    real_exp_ini = cu1.selectbox("Início do Realizado:", meses_disponiveis, index=0, key="unif_real_ini")
-    real_exp_fim = cu2.selectbox("Fim do Realizado:", meses_disponiveis, index=len(meses_disponiveis) - 1, key="unif_real_fim")
+    real_exp_ini = cu1.selectbox("Início do Realizado:", meses_disponiveis, index=idx_real_ini, key="unif_real_ini")
+    real_exp_fim = cu2.selectbox("Fim do Realizado:", meses_disponiveis, index=idx_real_fim, key="unif_real_fim")
     tipo_val_unif = cu3.selectbox(
         "Métrica nas colunas mensais:",
         ["Saldo Líquido (Crédito - Débito)", "Débito e Crédito (Lado a Lado)", "Apenas Débito", "Apenas Crédito"],
@@ -966,10 +1519,31 @@ def render_tab_previsao(df_todos: pd.DataFrame, empresas_df: pd.DataFrame, qtd_p
         base_analitica_unif.to_excel(writer, sheet_name="Base_Unificada_Analitica", index=False)
         aplicar_cores_excel(writer, "Base_Unificada_Analitica")
 
-    st.download_button(
+    col_unif_dl1, col_unif_dl2 = st.columns(2)
+    col_unif_dl1.download_button(
         label=f"Baixar Excel Unificado: Realizado ({real_exp_ini} a {real_exp_fim}) + Previsão ({prev_inicio} a {prev_fim})",
         data=buf_unif.getvalue(),
         file_name=f"relatorio_completo_{sufixo_prev_emp}_{real_exp_ini}_a_{prev_fim}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary"
+        use_container_width=True,
+        key=f"btn_xlsx_unif_{sufixo_prev_emp}_{real_exp_ini}_{prev_fim}",
     )
+
+    try:
+        pdf_unif_bytes, _ = gerar_pdf_unificado_bytes(
+            df_efetivado=df_real_unif,
+            df_prev=df_prev,
+            titulo_escopo=titulo_escopo_prev,
+            periodo_label=f"Real ({real_exp_ini} a {real_exp_fim}) + Prev ({prev_inicio} a {prev_fim})",
+        )
+        col_unif_dl2.download_button(
+            label=f"Baixar PDF Unificado: Realizado ({real_exp_ini} a {real_exp_fim}) + Previsão ({prev_inicio} a {prev_fim})",
+            data=pdf_unif_bytes,
+            file_name=f"relatorio_unificado_{sufixo_prev_emp}_{real_exp_ini}_a_{prev_fim}.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+            key=f"btn_pdf_unif_{sufixo_prev_emp}_{real_exp_ini}_{prev_fim}",
+        )
+    except Exception as e:
+        col_unif_dl2.error(f"Erro ao gerar PDF unificado: {e}")

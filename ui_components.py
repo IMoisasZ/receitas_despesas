@@ -338,3 +338,20 @@ def aplicar_cores_excel(writer, sheet_name: str):
                     cell.font = font_bold_neg if is_total_row else font_neg
                 elif cell.value > 0.004:
                     cell.font = font_bold_pos if is_total_row else font_pos
+
+def colorir_entrada_saida_styler(val):
+    """Aplica cor e fundo suave diferenciando Entrada (Azul - Crédito) e Saída (Laranja - Débito)."""
+    if isinstance(val, (int, float, np.number)) and not pd.isna(val):
+        if val < -0.004:
+            return (
+                f"color: {COR_LARANJA_PRINCIPAL}; "
+                f"background-color: rgba(243, 111, 33, 0.14); "
+                f"font-weight: 600;"
+            )
+        elif val > 0.004:
+            return (
+                f"color: {COR_AZUL_PRINCIPAL}; "
+                f"background-color: rgba(0, 92, 185, 0.14); "
+                f"font-weight: 600;"
+            )
+    return "background-color: rgba(128, 128, 128, 0.05); opacity: 0.75;"
