@@ -1,4 +1,5 @@
 import io
+import re
 import unicodedata
 import streamlit as st
 import pandas as pd
@@ -179,117 +180,698 @@ def render_tab_ajustes(
     qtd_pendentes_geral: int,
     todas_empresas_lista: list[str]
 ):
-    if qtd_pendentes_geral == 0:
-        st.success("Todos os lançamentos de todas as empresas possuem Categoria e Subcategoria preenchidas!")
+    """
+    Aba 1 - Ajustes Pendentes em 2 etapas sequenciais + Rateios (Fixos e Manuais/Aprendidos).
+    """
+    from centro_custo_cadastro import listar_centros_custo
+    df_cc_cad = listar_centros_custo(str(db.DB_PATH))
+
+    cc_ativos = df_cc_cad[df_cc_cad["ativo"]].copy() if (not df_cc_cad.empty and "ativo" in df_cc_cad.columns) else df_cc_cad.copy()
+    validos_por_empresa: dict[str, set[str]] = {}
+    opcoes_cc_por_empresa: dict[str, list[str]] = {}
+    mapa_rotulo_para_chave: dict[str, str] = {}
+
+    if not cc_ativos.empty:
+        for emp_nome, grp in cc_ativos.groupby("empresa"):
+            emp_up = str(emp_nome).strip().upper()
+            chaves = set()
+            opcoes_emp = []
+            for _, r in grp.iterrows():
+                sigla_cod = str(r.get("sigla_cod_interno") or "").strip().upper()
+                cod_int = str(r.get("cod_interno") or "").strip().upper()
+                desc = str(r.get("descricao") or "").strip().upper()
+                dept = str(r.get("departamento") or "").strip().upper()
+                if sigla_cod:
+                    chaves.add(sigla_cod)
+                if cod_int:
+                    chaves.add(cod_int)
+
+                chave_principal = sigla_cod if sigla_cod else cod_int
+                if chave_principal:
+                    rotulo = f"{chave_principal} — {desc}" + (f" [{dept}]" if dept else "")
+                    opcoes_emp.append(rotulo)
+                    mapa_rotulo_para_chave[rotulo] = chave_principal
+
+            validos_por_empresa[emp_up] = chaves
+            opcoes_cc_por_empresa[emp_up] = sorted(set(opcoes_emp))
+
+    todas_opcoes_cc = sorted(mapa_rotulo_para_chave.keys())
+    mapa_emp_nome_id = {
+        str(row["empresa"]).strip().upper(): int(row["empresa_id"])
+        for _, row in df_todos[["empresa_id", "empresa"]].drop_duplicates().iterrows()
+    }
+
+    # ==========================================================================
+    # ETAPA 1: AJUSTE DE CATEGORIA E SUBCATEGORIA
+    # ==========================================================================
+    if qtd_pendentes_geral > 0:
+        st.info("**Etapa 1 de 2 — Classificação de Categoria e Subcategoria**")
+        st.error(
+            f"Existem **{qtd_pendentes_geral} lançamentos** sem Categoria ou Subcategoria. "
+            "Selecione apenas opções já cadastradas na base e clique em **Salvar Ajustes**."
+        )
+
+        emp_ajuste_opcoes = ["Todas as Empresas"] + todas_empresas_lista
+        emp_ajuste_sel = st.selectbox("Filtrar pendências por Empresa:", emp_ajuste_opcoes, key="filtro_emp_ajuste")
+
+        df_pendentes = df_todos[mask_pendentes_geral].copy()
+        if emp_ajuste_sel != "Todas as Empresas":
+            df_pendentes = df_pendentes[df_pendentes["empresa"] == emp_ajuste_sel].copy()
+
+        df_validos = df_todos.loc[
+            ~mask_pendentes_geral,
+            ["categoria", "subcategoria"]
+        ].dropna().drop_duplicates()
+
+        mapa_cat_sub = (
+            df_validos.groupby("categoria")["subcategoria"]
+            .apply(lambda s: sorted(s.unique().tolist()))
+            .to_dict()
+        )
+
+        categorias_cadastradas = sorted(mapa_cat_sub.keys())
+        subcategorias_cadastradas = sorted(df_validos["subcategoria"].unique().tolist())
+
+        if st.session_state.pop("limpar_campos_lote", False):
+            st.session_state["fav_lote_sel"] = ""
+            st.session_state["cat_lote"] = ""
+            st.session_state["sub_lote"] = ""
+
+        favs_pendentes = sorted(df_pendentes["favorecido"].dropna().unique().tolist())
+        opcoes_fav = [""] + favs_pendentes
+        fav_sel = ""
+        focar_fav = False
+
+        with st.expander("Preenchimento rápido em lote (por Favorecido)", expanded=True):
+            if not favs_pendentes:
+                st.info("Nenhum favorecido pendente para o filtro atual.")
+            else:
+                if st.session_state.get("fav_lote_sel") not in opcoes_fav:
+                    st.session_state["fav_lote_sel"] = ""
+
+                col_f1, col_f2, col_f3, col_f4 = st.columns([3, 2, 2, 1.5], vertical_alignment="bottom")
+
+                fav_sel = col_f1.selectbox("Favorecido com pendência:", opcoes_fav, key="fav_lote_sel")
+                cat_lote = col_f2.selectbox(
+                    "Categoria (cadastradas):",
+                    [""] + categorias_cadastradas,
+                    key="cat_lote"
+                )
+
+                subs_filtradas = mapa_cat_sub.get(cat_lote, []) if cat_lote else []
+                if st.session_state.get("sub_lote") not in ([""] + subs_filtradas):
+                    st.session_state["sub_lote"] = ""
+
+                sub_lote = col_f3.selectbox(
+                    "Subcategoria (vinculada):",
+                    [""] + subs_filtradas,
+                    key="sub_lote",
+                    disabled=(not cat_lote)
+                )
+
+                if col_f4.button("Aplicar ao Favorecido", use_container_width=True):
+                    if fav_sel and cat_lote and sub_lote:
+                        alvo = df_pendentes[df_pendentes["favorecido"] == fav_sel].copy()
+                        alvo["categoria"] = cat_lote
+                        alvo["subcategoria"] = sub_lote
+                        db.atualizar_categorias_lote(alvo)
+                        st.session_state["limpar_campos_lote"] = True
+                        st.session_state["focar_fav_grade"] = False
+                        st.session_state["msg_lote_sucesso"] = (
+                            f"{len(alvo)} registros de '{fav_sel}' atualizados!"
+                        )
+                        st.rerun()
+                    else:
+                        st.warning("Selecione o Favorecido, a Categoria e a Subcategoria.")
+
+                focar_fav = st.checkbox(
+                    "Mostrar na grade apenas os registros do Favorecido selecionado",
+                    value=False,
+                    key="focar_fav_grade"
+                )
+
+        if "msg_lote_sucesso" in st.session_state:
+            st.success(st.session_state.pop("msg_lote_sucesso"))
+
+        df_grade = df_pendentes.copy()
+        if focar_fav and fav_sel:
+            df_grade = df_grade[df_grade["favorecido"] == fav_sel].copy()
+
+        st.subheader(f"Edição Individual na Grade ({len(df_grade)} registros)")
+        cols_edicao = [
+            "id", "empresa", "data", "favorecido", "historico", "centro_custo",
+            "debito", "credito", "categoria", "subcategoria"
+        ]
+
+        df_editado = st.data_editor(
+            df_grade[cols_edicao],
+            use_container_width=True,
+            hide_index=True,
+            disabled=["id", "empresa", "data", "favorecido", "historico", "centro_custo", "debito", "credito"],
+            column_config={
+                "id": st.column_config.NumberColumn("ID", width="small"),
+                "empresa": st.column_config.TextColumn("Empresa", width="small"),
+                "data": st.column_config.TextColumn("Data", width="small"),
+                "favorecido": st.column_config.TextColumn("Favorecido"),
+                "historico": st.column_config.TextColumn("Histórico"),
+                "centro_custo": st.column_config.TextColumn("Centro Custo", width="small"),
+                "debito": st.column_config.NumberColumn("Débito (R$)", format="%.2f"),
+                "credito": st.column_config.NumberColumn("Crédito (R$)", format="%.2f"),
+                "categoria": st.column_config.SelectboxColumn(
+                    "Categoria",
+                    options=categorias_cadastradas,
+                    required=True
+                ),
+                "subcategoria": st.column_config.SelectboxColumn(
+                    "Subcategoria",
+                    options=subcategorias_cadastradas,
+                    required=True
+                ),
+            },
+            key="editor_pendentes"
+        )
+
+        if st.button("Salvar Ajustes no Banco de Dados", type="primary"):
+            pares_validos_set = set(zip(df_validos["categoria"], df_validos["subcategoria"]))
+            inconsistentes = []
+
+            for _, row in df_editado.iterrows():
+                cat = row["categoria"]
+                sub = row["subcategoria"]
+                if pd.notna(cat) and pd.notna(sub) and str(cat).strip() != "" and str(sub).strip() != "":
+                    if (cat, sub) not in pares_validos_set:
+                        inconsistentes.append(f"ID {row['id']}: '{sub}' não pertence a '{cat}'")
+
+            if inconsistentes:
+                st.error("Combinação inválida detectada:\n- " + "\n- ".join(inconsistentes))
+            else:
+                db.atualizar_categorias_lote(df_editado)
+                st.success("Alterações salvas com sucesso!")
+                st.rerun()
         return
 
-    st.error(
-        f"Existem **{qtd_pendentes_geral} lançamentos** sem Categoria ou Subcategoria. "
-        "Selecione apenas opções já cadastradas na base e clique em **Salvar Ajustes**."
-    )
+    # ==========================================================================
+    # ETAPA 2: AJUSTE DE CENTROS DE CUSTO (VAZIOS OU NÃO CADASTRADOS)
+    # ==========================================================================
+    st.success("1º Ajuste de Categoria e Subcategoria — Status: OK!")
+    st.info("**Etapa 2 de 2 — Validação, Regras Automáticas e Ajuste de Centros de Custo**")
 
-    emp_ajuste_opcoes = ["Todas as Empresas"] + todas_empresas_lista
-    emp_ajuste_sel = st.selectbox("Filtrar pendências por Empresa:", emp_ajuste_opcoes, key="filtro_emp_ajuste")
+    if df_cc_cad.empty:
+        st.warning(
+            "Nenhum Centro de Custo cadastrado no banco de dados. "
+            "Abra **Centros de Custo** na barra lateral para importar ou cadastrar a base oficial."
+        )
+        return
 
-    df_pendentes = df_todos[mask_pendentes_geral].copy()
-    if emp_ajuste_sel != "Todas as Empresas":
-        df_pendentes = df_pendentes[df_pendentes["empresa"] == emp_ajuste_sel].copy()
+    def _cc_eh_invalido(row: pd.Series) -> bool:
+        cc_val = str(row["centro_custo"]).strip().upper() if pd.notna(row["centro_custo"]) else ""
+        if cc_val in ("", "NAN", "NONE", "NULL"):
+            return True
+        emp_val = str(row["empresa"]).strip().upper() if pd.notna(row["empresa"]) else ""
+        conjunto_valido = validos_por_empresa.get(emp_val)
+        if not conjunto_valido:
+            conjunto_valido = set().union(*validos_por_empresa.values()) if validos_por_empresa else set()
+        return cc_val not in conjunto_valido
 
-    df_validos = df_todos.loc[
-        ~mask_pendentes_geral,
-        ["categoria", "subcategoria"]
-    ].drop_duplicates()
+    mask_cc_pendente = df_todos.apply(_cc_eh_invalido, axis=1)
+    qtd_cc_pendente = int(mask_cc_pendente.sum())
 
-    mapa_cat_sub = (
-        df_validos.groupby("categoria")["subcategoria"]
-        .apply(lambda s: sorted(s.unique().tolist()))
-        .to_dict()
-    )
-
-    categorias_cadastradas = sorted(mapa_cat_sub.keys())
-    subcategorias_cadastradas = sorted(df_validos["subcategoria"].unique().tolist())
-
-    with st.expander("Preenchimento rápido em lote (por Favorecido)", expanded=True):
-        favs_pendentes = sorted(df_pendentes["favorecido"].dropna().unique().tolist())
-        col_f1, col_f2, col_f3, col_f4 = st.columns([3, 2, 2, 1.5])
-
-        fav_sel = col_f1.selectbox("Favorecido com pendência:", favs_pendentes)
-        cat_lote = col_f2.selectbox(
-            "Categoria (cadastradas):",
-            [""] + categorias_cadastradas,
-            key="cat_lote"
+    if qtd_cc_pendente == 0:
+        st.success("2º Ajuste de Centro de Custo — Status: OK! Todos os lançamentos estão com Centro de Custo válido.")
+    else:
+        st.error(
+            f"Existem **{qtd_cc_pendente} lançamentos** com Centro de Custo vazio ou não cadastrado "
+            "na base oficial de Centros de Custo. Ao alterar, a regra é salva automaticamente para futuras importações."
         )
 
-        subs_filtradas = mapa_cat_sub.get(cat_lote, []) if cat_lote else []
-        sub_lote = col_f3.selectbox(
-            "Subcategoria (vinculada):",
-            [""] + subs_filtradas,
-            key="sub_lote",
-            disabled=(not cat_lote)
+        emp_cc_opcoes = ["Todas as Empresas"] + todas_empresas_lista
+        emp_cc_sel = st.selectbox("Filtrar pendências de Centro de Custo por Empresa:", emp_cc_opcoes, key="filtro_emp_cc")
+
+        df_pend_cc = df_todos[mask_cc_pendente].copy()
+        if emp_cc_sel != "Todas as Empresas":
+            df_pend_cc = df_pend_cc[df_pend_cc["empresa"] == emp_cc_sel].copy()
+
+        if st.session_state.pop("limpar_campos_lote_cc", False):
+            st.session_state["cc_atual_lote_sel"] = ""
+            st.session_state["fav_cc_lote_sel"] = ""
+            st.session_state["novo_cc_lote_sel"] = ""
+
+        cc_atuais_disp = sorted(
+            df_pend_cc["centro_custo"].fillna("<VAZIO>").astype(str).str.strip().unique().tolist()
         )
+        favs_cc_disp = sorted(df_pend_cc["favorecido"].dropna().unique().tolist())
 
-        if col_f4.button("Aplicar ao Favorecido", use_container_width=True):
-            if cat_lote and sub_lote:
-                alvo = df_pendentes[df_pendentes["favorecido"] == fav_sel].copy()
-                alvo["categoria"] = cat_lote
-                alvo["subcategoria"] = sub_lote
-                db.atualizar_categorias_lote(alvo)
-                st.success(f"{len(alvo)} registros de '{fav_sel}' atualizados!")
-                st.rerun()
-            else:
-                st.warning("Selecione a Categoria e a Subcategoria.")
+        opcoes_cc_origem = [""] + cc_atuais_disp
+        opcoes_fav_cc = [""] + favs_cc_disp
 
-    st.subheader("Edição Individual na Grade")
-    cols_edicao = [
-        "id", "empresa", "data", "favorecido", "historico", "centro_custo",
-        "debito", "credito", "categoria", "subcategoria"
-    ]
-
-    df_editado = st.data_editor(
-        df_pendentes[cols_edicao],
-        use_container_width=True,
-        hide_index=True,
-        disabled=["id", "empresa", "data", "favorecido", "historico", "centro_custo", "debito", "credito"],
-        column_config={
-            "id": st.column_config.NumberColumn("ID", width="small"),
-            "empresa": st.column_config.TextColumn("Empresa", width="small"),
-            "data": st.column_config.TextColumn("Data", width="small"),
-            "favorecido": st.column_config.TextColumn("Favorecido"),
-            "historico": st.column_config.TextColumn("Histórico"),
-            "centro_custo": st.column_config.TextColumn("Centro Custo", width="small"),
-            "debito": st.column_config.NumberColumn("Débito (R$)", format="%.2f"),
-            "credito": st.column_config.NumberColumn("Crédito (R$)", format="%.2f"),
-            "categoria": st.column_config.SelectboxColumn(
-                "Categoria",
-                options=categorias_cadastradas,
-                required=True
-            ),
-            "subcategoria": st.column_config.SelectboxColumn(
-                "Subcategoria",
-                options=subcategorias_cadastradas,
-                required=True
-            ),
-        },
-        key="editor_pendentes"
-    )
-
-    if st.button("Salvar Ajustes no Banco de Dados", type="primary"):
-        pares_validos_set = set(zip(df_validos["categoria"], df_validos["subcategoria"]))
-        inconsistentes = []
-
-        for _, row in df_editado.iterrows():
-            cat = row["categoria"]
-            sub = row["subcategoria"]
-            if pd.notna(cat) and pd.notna(sub) and str(cat).strip() != "" and str(sub).strip() != "":
-                if (cat, sub) not in pares_validos_set:
-                    inconsistentes.append(f"ID {row['id']}: '{sub}' não pertence a '{cat}'")
-
-        if inconsistentes:
-            st.error("Combinação inválida detectada:\n- " + "\n- ".join(inconsistentes))
+        if emp_cc_sel != "Todas as Empresas" and emp_cc_sel in opcoes_cc_por_empresa:
+            opcoes_destino_cc = [""] + opcoes_cc_por_empresa[emp_cc_sel]
         else:
-            db.atualizar_categorias_lote(df_editado)
-            st.success("Alterações salvas com sucesso!")
-            st.rerun()
+            opcoes_destino_cc = [""] + todas_opcoes_cc
+
+        with st.expander("Substituição rápida em lote e criação de regra automática", expanded=True):
+            if st.session_state.get("cc_atual_lote_sel") not in opcoes_cc_origem:
+                st.session_state["cc_atual_lote_sel"] = ""
+            if st.session_state.get("fav_cc_lote_sel") not in opcoes_fav_cc:
+                st.session_state["fav_cc_lote_sel"] = ""
+            if st.session_state.get("novo_cc_lote_sel") not in opcoes_destino_cc:
+                st.session_state["novo_cc_lote_sel"] = ""
+
+            c_cc1, c_cc2, c_cc3, c_cc4 = st.columns([2.2, 2.5, 3.3, 1.5], vertical_alignment="bottom")
+
+            cc_orig_sel = c_cc1.selectbox(
+                "Centro de Custo atual (inválido/vazio):",
+                opcoes_cc_origem,
+                key="cc_atual_lote_sel",
+                help="Selecione um código inválido/vazio para substituir todos os lançamentos com esse código."
+            )
+            fav_cc_sel = c_cc2.selectbox(
+                "Favorecido (opcional):",
+                opcoes_fav_cc,
+                key="fav_cc_lote_sel",
+                help="Preencha para filtrar e salvar regra específica para o favorecido."
+            )
+            novo_cc_rotulo = c_cc3.selectbox(
+                "Novo Centro de Custo (cadastrado):",
+                opcoes_destino_cc,
+                key="novo_cc_lote_sel"
+            )
+
+            if c_cc4.button("Aplicar e Salvar Regra", use_container_width=True, key="btn_aplicar_cc_lote"):
+                if not novo_cc_rotulo:
+                    st.warning("Selecione o novo Centro de Custo cadastrado.")
+                elif not cc_orig_sel and not fav_cc_sel:
+                    st.warning("Selecione pelo menos o Centro de Custo atual ou um Favorecido para aplicar em lote.")
+                else:
+                    alvo_cc = df_pend_cc.copy()
+                    if cc_orig_sel:
+                        if cc_orig_sel == "<VAZIO>":
+                            alvo_cc = alvo_cc[
+                                alvo_cc["centro_custo"].isna()
+                                | (alvo_cc["centro_custo"].astype(str).str.strip() == "")
+                            ]
+                        else:
+                            alvo_cc = alvo_cc[
+                                alvo_cc["centro_custo"].fillna("").astype(str).str.strip().str.upper() == cc_orig_sel.upper()
+                            ]
+                    if fav_cc_sel:
+                        alvo_cc = alvo_cc[alvo_cc["favorecido"] == fav_cc_sel]
+
+                    if alvo_cc.empty:
+                        st.warning("Nenhum lançamento encontrado com a combinação de filtros selecionada.")
+                    else:
+                        chave_cc_nova = mapa_rotulo_para_chave[novo_cc_rotulo]
+                        regras_lote = []
+                        for emp_u, grp_emp in alvo_cc.groupby("empresa"):
+                            emp_k = str(emp_u).strip().upper()
+                            emp_id_k = mapa_emp_nome_id.get(emp_k)
+                            if emp_id_k is None:
+                                continue
+                            regras_lote.append({
+                                "empresa_id": emp_id_k,
+                                "cc_origem": cc_orig_sel if cc_orig_sel else "<VAZIO>",
+                                "favorecido": fav_cc_sel if fav_cc_sel else "",
+                                "historico": "",
+                                "novo_centro_custo": chave_cc_nova,
+                            })
+
+                        for r_item in regras_lote:
+                            db.salvar_regras_centro_custo(
+                                empresa_id=r_item["empresa_id"],
+                                regras=[r_item],
+                                aplicar_nos_lancamentos_atuais=True,
+                            )
+
+                        st.session_state["limpar_campos_lote_cc"] = True
+                        st.session_state["focar_cc_grade"] = False
+                        st.session_state["msg_cc_lote_sucesso"] = (
+                            f"{len(alvo_cc)} lançamento(s) atualizado(s) para '{chave_cc_nova}' e regra salva para próximas importações!"
+                        )
+                        st.rerun()
+
+            focar_cc = st.checkbox(
+                "Mostrar na grade apenas os registros filtrados acima",
+                value=False,
+                key="focar_cc_grade"
+            )
+
+        if "msg_cc_lote_sucesso" in st.session_state:
+            st.success(st.session_state.pop("msg_cc_lote_sucesso"))
+
+        df_grade_cc = df_pend_cc.copy()
+        if focar_cc:
+            if cc_orig_sel:
+                if cc_orig_sel == "<VAZIO>":
+                    df_grade_cc = df_grade_cc[
+                        df_grade_cc["centro_custo"].isna()
+                        | (df_grade_cc["centro_custo"].astype(str).str.strip() == "")
+                    ]
+                else:
+                    df_grade_cc = df_grade_cc[
+                        df_grade_cc["centro_custo"].fillna("").astype(str).str.strip().str.upper() == cc_orig_sel.upper()
+                    ]
+            if fav_cc_sel:
+                df_grade_cc = df_grade_cc[df_grade_cc["favorecido"] == fav_cc_sel]
+
+        st.subheader(f"Edição Individual na Grade ({len(df_grade_cc)} registros)")
+
+        df_grade_cc_ui = df_grade_cc.copy()
+        df_grade_cc_ui["cc_atual_exib"] = df_grade_cc_ui["centro_custo"].fillna("<VAZIO>")
+        df_grade_cc_ui["novo_centro_custo"] = ""
+
+        cols_edicao_cc = [
+            "id", "empresa", "data", "favorecido", "historico",
+            "categoria", "subcategoria", "debito", "credito",
+            "cc_atual_exib", "novo_centro_custo"
+        ]
+
+        df_editado_cc = st.data_editor(
+            df_grade_cc_ui[cols_edicao_cc],
+            use_container_width=True,
+            hide_index=True,
+            disabled=[
+                "id", "empresa", "data", "favorecido", "historico",
+                "categoria", "subcategoria", "debito", "credito", "cc_atual_exib"
+            ],
+            column_config={
+                "id": st.column_config.NumberColumn("ID", width="small"),
+                "empresa": st.column_config.TextColumn("Empresa", width="small"),
+                "data": st.column_config.TextColumn("Data", width="small"),
+                "favorecido": st.column_config.TextColumn("Favorecido"),
+                "historico": st.column_config.TextColumn("Histórico"),
+                "categoria": st.column_config.TextColumn("Categoria", width="medium"),
+                "subcategoria": st.column_config.TextColumn("Subcategoria", width="medium"),
+                "debito": st.column_config.NumberColumn("Débito (R$)", format="%.2f"),
+                "credito": st.column_config.NumberColumn("Crédito (R$)", format="%.2f"),
+                "cc_atual_exib": st.column_config.TextColumn("CC Atual (Inválido)", width="medium"),
+                "novo_centro_custo": st.column_config.SelectboxColumn(
+                    "Novo Centro de Custo",
+                    options=[""] + todas_opcoes_cc,
+                    width="large",
+                    required=False
+                ),
+            },
+            key="editor_pendentes_cc"
+        )
+
+        if st.button("Salvar Ajustes e Regras de Centro de Custo", type="primary", key="btn_salvar_cc_grade"):
+            linhas_alteradas = df_editado_cc[
+                df_editado_cc["novo_centro_custo"].notna()
+                & (df_editado_cc["novo_centro_custo"].astype(str).str.strip() != "")
+            ].copy()
+
+            if linhas_alteradas.empty:
+                st.info("Selecione o 'Novo Centro de Custo' em pelo menos uma linha antes de salvar.")
+            else:
+                erros_emp = []
+                regras_a_salvar = []
+                for _, row in linhas_alteradas.iterrows():
+                    rotulo_esc = str(row["novo_centro_custo"]).strip()
+                    chave_nova = mapa_rotulo_para_chave.get(rotulo_esc, "")
+                    emp_row = str(row["empresa"]).strip().upper()
+                    emp_id_row = mapa_emp_nome_id.get(emp_row)
+                    if emp_row in validos_por_empresa and chave_nova not in validos_por_empresa[emp_row]:
+                        erros_emp.append(
+                            f"ID {row['id']}: '{chave_nova}' não pertence à empresa {emp_row}"
+                        )
+                    elif emp_id_row is not None:
+                        cc_orig_row = str(row["cc_atual_exib"] or "<VAZIO>").strip().upper()
+                        fav_row = str(row["favorecido"] or "").strip().upper()
+                        regras_a_salvar.append({
+                            "empresa_id": emp_id_row,
+                            "cc_origem": cc_orig_row if cc_orig_row else "<VAZIO>",
+                            "favorecido": fav_row,
+                            "historico": "",
+                            "novo_centro_custo": chave_nova,
+                        })
+
+                if erros_emp:
+                    st.error("Centro de custo incompatível com a empresa:\n- " + "\n- ".join(erros_emp))
+                else:
+                    por_emp_regras: dict[int, list[dict]] = {}
+                    for rg in regras_a_salvar:
+                        por_emp_regras.setdefault(rg["empresa_id"], []).append(rg)
+
+                    for eid_r, lista_r in por_emp_regras.items():
+                        db.salvar_regras_centro_custo(
+                            empresa_id=eid_r,
+                            regras=lista_r,
+                            aplicar_nos_lancamentos_atuais=True,
+                        )
+                    st.success(
+                        f"{len(regras_a_salvar)} regra(s) de Centro de Custo salva(s) e aplicada(s)!"
+                    )
+                    st.rerun()
+
+    # Gerenciador de Regras Salvas de Centro de Custo
+    with st.expander("Regras Salvas de Centro de Custo (aplicadas automaticamente na importação)", expanded=False):
+        df_regras_cc = db.listar_regras_centro_custo()
+        if df_regras_cc.empty:
+            st.caption("Nenhuma regra de Centro de Custo cadastrada ainda.")
+        else:
+            for _, rg_row in df_regras_cc.iterrows():
+                r_c1, r_c2, r_c3 = st.columns([4.5, 1.5, 1.0], vertical_alignment="center")
+                fav_txt = rg_row["favorecido"] if rg_row["favorecido"] else "<QUALQUER FAVORECIDO>"
+                orig_txt = rg_row["cc_origem"] if rg_row["cc_origem"] else "<VAZIO>"
+                r_c1.write(
+                    f"**{rg_row['empresa']}** — Origem: `{orig_txt}` | Favorecido: `{fav_txt}` "
+                    f"→ **`{rg_row['novo_centro_custo']}`**"
+                )
+                if r_c2.button("Reaplicar", key=f"btn_reap_regra_{rg_row['id']}", use_container_width=True):
+                    n_ap = db.aplicar_regras_centro_custo_empresa(int(rg_row["empresa_id"]))
+                    st.success(f"Regra reaplicada ({n_ap} lançamento(s) atualizado(s)).")
+                    st.rerun()
+                if r_c3.button("Excluir", key=f"btn_del_regra_{rg_row['id']}", use_container_width=True):
+                    db.excluir_regra_centro_custo(int(rg_row["id"]))
+                    st.rerun()
+
+    # ==========================================================================
+    # BLOCO DE RATEIOS (FIXOS SALVOS E MANUAIS COM MEMÓRIA AUTOMÁTICA)
+    # ==========================================================================
+    st.divider()
+    st.subheader("Rateios de Lançamentos (Fixos Salvos e Manuais Automáticos)")
+
+    if "msg_rateio_sucesso" in st.session_state:
+        st.success(st.session_state.pop("msg_rateio_sucesso"))
+
+    chaves_cc_disponiveis = sorted(
+        {k for s in validos_por_empresa.values() for k in s}
+        | set(df_todos["centro_custo"].dropna().astype(str).str.strip().str.upper().tolist())
+    )
+    cats_disp_rateio = [""] + sorted(df_todos["categoria"].dropna().astype(str).str.strip().unique().tolist())
+    subs_disp_rateio = [""] + sorted(df_todos["subcategoria"].dropna().astype(str).str.strip().unique().tolist())
+
+    # 1) Cadastrar Rateio Fixo (Template reutilizável em %)
+    with st.expander("Cadastrar Novo Rateio Fixo (em %)", expanded=False):
+        rf_c1, rf_c2 = st.columns([2, 3])
+        nome_rf = rf_c1.text_input("Nome do Rateio Fixo *", placeholder="Ex.: RATEIO OPERACIONAL 60/40", key="rf_nome_input")
+        desc_rf = rf_c2.text_input("Descrição", placeholder="Ex.: Divide custos compartilhados", key="rf_desc_input")
+
+        df_rf_base = pd.DataFrame(
+            [
+                {"centro_custo": chaves_cc_disponiveis[0] if chaves_cc_disponiveis else "", "categoria": "", "subcategoria": "", "percentual": 50.0},
+                {"centro_custo": chaves_cc_disponiveis[1] if len(chaves_cc_disponiveis) > 1 else (chaves_cc_disponiveis[0] if chaves_cc_disponiveis else ""), "categoria": "", "subcategoria": "", "percentual": 50.0},
+            ]
+        )
+        df_rf_edit = st.data_editor(
+            df_rf_base,
+            num_rows="dynamic",
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "centro_custo": st.column_config.SelectboxColumn("Centro de Custo *", options=[""] + chaves_cc_disponiveis, required=True),
+                "categoria": st.column_config.SelectboxColumn("Categoria (opcional)", options=cats_disp_rateio),
+                "subcategoria": st.column_config.SelectboxColumn("Subcategoria (opcional)", options=subs_disp_rateio),
+                "percentual": st.column_config.NumberColumn("Percentual (%)", min_value=0.0, max_value=100.0, step=0.01, format="%.2f"),
+            },
+            key="editor_novo_rateio_fixo",
+        )
+        soma_rf = float(pd.to_numeric(df_rf_edit["percentual"], errors="coerce").fillna(0.0).sum()) if not df_rf_edit.empty else 0.0
+        st.caption(f"Soma atual do rateio fixo: **{soma_rf:.2f}%** (deve fechar em 100,00%).")
+
+        if st.button("Salvar Rateio Fixo", type="primary", key="btn_salvar_rf"):
+            try:
+                novo_rf_id = db.rateio_service.criar_rateio_fixo(
+                    nome=nome_rf,
+                    descricao=desc_rf,
+                    itens=df_rf_edit.to_dict(orient="records"),
+                )
+                st.session_state["msg_rateio_sucesso"] = f"Rateio fixo salvo com sucesso (ID #{novo_rf_id})."
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Erro ao salvar rateio fixo: {exc}")
+
+    # 2) Aplicar Rateio Fixo ou Manual em um Lançamento existente
+    with st.expander("Aplicar Rateio em um Lançamento (Substitui valor original pelos rateios)", expanded=True):
+        emp_rat_opcoes = ["Todas as Empresas"] + todas_empresas_lista
+        emp_rat_sel = st.selectbox("Empresa do lançamento:", emp_rat_opcoes, key="flt_emp_rateio_lanc")
+
+        df_base_rat = df_todos.copy()
+        if emp_rat_sel != "Todas as Empresas":
+            df_base_rat = df_base_rat[df_base_rat["empresa"] == emp_rat_sel].copy()
+
+        busca_rat = st.text_input(
+            "Buscar lançamento por ID, Favorecido, Histórico ou Centro de Custo:",
+            placeholder="Ex.: ENERGIA, NF, 123...",
+            key="txt_busca_lanc_rateio",
+        )
+        if busca_rat and busca_rat.strip():
+            termo_r = busca_rat.strip().lower()
+            df_base_rat = df_base_rat[
+                df_base_rat["id"].astype(str).str.contains(termo_r, na=False)
+                | df_base_rat["favorecido"].fillna("").str.lower().str.contains(termo_r, na=False)
+                | df_base_rat["historico"].fillna("").str.lower().str.contains(termo_r, na=False)
+                | df_base_rat["centro_custo"].fillna("").str.lower().str.contains(termo_r, na=False)
+            ]
+
+        if df_base_rat.empty:
+            st.info("Nenhum lançamento encontrado com esse filtro.")
+        else:
+            df_lim = df_base_rat.head(200)
+            mapa_lanc_rat = {
+                f"#{int(r['id'])} | {r['empresa']} | {r['data']} | {r['favorecido'] or '-'} | {r['historico'] or '-'} | "
+                f"Déb: R$ {float(r['debito'] or 0):.2f} | Créd: R$ {float(r['credito'] or 0):.2f}": int(r["id"])
+                for _, r in df_lim.iterrows()
+            }
+            lanc_label_sel = st.selectbox("Selecione o lançamento para ratear:", list(mapa_lanc_rat.keys()), key="sel_lanc_para_ratear")
+            lanc_id_alvo = mapa_lanc_rat[lanc_label_sel]
+            lanc_row_alvo = df_lim[df_lim["id"] == lanc_id_alvo].iloc[0]
+
+            deb_alvo = float(lanc_row_alvo["debito"] or 0.0)
+            cred_alvo = float(lanc_row_alvo["credito"] or 0.0)
+            st.write(
+                f"**Registro selecionado #{lanc_id_alvo}:** Favorecido: `{lanc_row_alvo['favorecido'] or '-'}` | "
+                f"Histórico: `{lanc_row_alvo['historico'] or '-'}` | "
+                f"**Débito:** R$ {deb_alvo:,.2f} | **Crédito:** R$ {cred_alvo:,.2f}"
+            )
+
+            tipo_aplic_rateio = st.radio(
+                "Como deseja ratear este lançamento?",
+                ["Chamar Rateio Fixo Salvo", "Rateio Manual (com memória por Favorecido + Histórico)"],
+                horizontal=True,
+                key="radio_tipo_aplic_rateio",
+            )
+
+            if tipo_aplic_rateio == "Chamar Rateio Fixo Salvo":
+                fixos_disp = db.rateio_service.listar_rateios_fixos(
+                    empresa_id=mapa_emp_nome_id.get(str(lanc_row_alvo["empresa"]).strip().upper())
+                )
+                if not fixos_disp:
+                    st.warning("Nenhum rateio fixo cadastrado ainda. Cadastre um acima.")
+                else:
+                    mapa_fixos_sel = {f"{f['nome']} ({len(f['itens'])} itens)": f for f in fixos_disp}
+                    nome_fixo_esc = st.selectbox("Selecione o rateio fixo:", list(mapa_fixos_sel.keys()), key="sel_fixo_aplicar")
+                    fixo_escolhido = mapa_fixos_sel[nome_fixo_esc]
+
+                    df_itens_fixo = pd.DataFrame(fixo_escolhido["itens"])
+                    st.dataframe(df_itens_fixo, use_container_width=True, hide_index=True)
+
+                    if st.button("Confirmar e Aplicar Rateio Fixo", type="primary", key="btn_aplicar_rf_lanc"):
+                        try:
+                            filhos_ids = db.rateio_service.aplicar_rateio_fixo(
+                                lancamento_id=lanc_id_alvo,
+                                rateio_fixo_id=int(fixo_escolhido["id"]),
+                            )
+                            st.session_state.pop("df_previsao_atual", None)
+                            st.session_state["msg_rateio_sucesso"] = (
+                                f"Rateio fixo '{fixo_escolhido['nome']}' aplicado ao lançamento #{lanc_id_alvo}! "
+                                f"Valor original excluído das somas e substituído por {len(filhos_ids)} lançamentos rateados."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Erro ao aplicar rateio fixo: {exc}")
+
+            else:
+                df_man_base = pd.DataFrame(
+                    [
+                        {
+                            "centro_custo": str(lanc_row_alvo["centro_custo"] or "").strip().upper(),
+                            "categoria": str(lanc_row_alvo["categoria"] or "").strip().upper(),
+                            "subcategoria": str(lanc_row_alvo["subcategoria"] or "").strip().upper(),
+                            "percentual": 50.0,
+                        },
+                        {
+                            "centro_custo": "",
+                            "categoria": str(lanc_row_alvo["categoria"] or "").strip().upper(),
+                            "subcategoria": str(lanc_row_alvo["subcategoria"] or "").strip().upper(),
+                            "percentual": 50.0,
+                        },
+                    ]
+                )
+                df_man_edit = st.data_editor(
+                    df_man_base,
+                    num_rows="dynamic",
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "centro_custo": st.column_config.SelectboxColumn("Centro de Custo *", options=[""] + chaves_cc_disponiveis, required=True),
+                        "categoria": st.column_config.SelectboxColumn("Categoria", options=cats_disp_rateio),
+                        "subcategoria": st.column_config.SelectboxColumn("Subcategoria", options=subs_disp_rateio),
+                        "percentual": st.column_config.NumberColumn("Percentual (%)", min_value=0.0, max_value=100.0, step=0.01, format="%.2f"),
+                    },
+                    key=f"editor_rateio_manual_{lanc_id_alvo}",
+                )
+                soma_man = float(pd.to_numeric(df_man_edit["percentual"], errors="coerce").fillna(0.0).sum()) if not df_man_edit.empty else 0.0
+                st.caption(f"Soma atual do rateio manual: **{soma_man:.2f}%** (deve fechar em 100,00%).")
+
+                memorizar_man = st.checkbox(
+                    "Salvar este rateio na memória (vincular a Favorecido + Histórico para reaplicar automaticamente em novas entradas)",
+                    value=True,
+                    key=f"chk_mem_rateio_{lanc_id_alvo}",
+                )
+
+                if st.button("Confirmar e Aplicar Rateio Manual", type="primary", key="btn_aplicar_man_lanc"):
+                    try:
+                        filhos_ids = db.rateio_service.aplicar_rateio_manual(
+                            lancamento_id=lanc_id_alvo,
+                            itens=df_man_edit.to_dict(orient="records"),
+                            memorizar=memorizar_man,
+                        )
+                        st.session_state.pop("df_previsao_atual", None)
+                        st.session_state["msg_rateio_sucesso"] = (
+                            f"Rateio manual aplicado ao lançamento #{lanc_id_alvo}! "
+                            f"Gerados {len(filhos_ids)} lançamentos rateados"
+                            f"{' e regra salva para próximas importações' if memorizar_man else ''}."
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Erro ao aplicar rateio manual: {exc}")
+
+    # 3) Gerenciar Rateios Fixos e Rateios Manuais Aprendidos Salvos
+    with st.expander("Rateios Fixos e Manuais Aprendidos Salvos", expanded=False):
+        fixos_cad = db.rateio_service.listar_rateios_fixos()
+        st.markdown("**Rateios Fixos Cadastrados**")
+        if not fixos_cad:
+            st.caption("Nenhum rateio fixo salvo.")
+        else:
+            for fx in fixos_cad:
+                fc1, fc2 = st.columns([5, 1], vertical_alignment="center")
+                resumo_itens = ", ".join(
+                    f"{it['centro_custo']} ({it['percentual']:.2f}%)" for it in fx["itens"]
+                )
+                fc1.write(f"**{fx['nome']}** — {resumo_itens}")
+                if fc2.button("Excluir", key=f"del_rf_{fx['id']}", use_container_width=True):
+                    db.rateio_service.excluir_rateio_fixo(int(fx["id"]))
+                    st.rerun()
+
+        st.divider()
+        aprendidos_cad = db.rateio_service.listar_rateios_aprendidos()
+        st.markdown("**Rateios Manuais Salvos na Memória (Favorecido + Histórico)**")
+        if not aprendidos_cad:
+            st.caption("Nenhum rateio manual salvo na memória ainda.")
+        else:
+            for ap in aprendidos_cad:
+                ac1, ac2 = st.columns([5, 1], vertical_alignment="center")
+                resumo_ap = ", ".join(
+                    f"{it['centro_custo']} ({it['percentual']:.2f}%)" for it in ap["itens"]
+                )
+                ac1.write(
+                    f"**Favorecido:** `{ap['favorecido_original'] or '-'}` | "
+                    f"**Histórico:** `{ap['historico_original'] or '-'}` → {resumo_ap}"
+                )
+                if ac2.button("Excluir", key=f"del_ra_{ap['id']}", use_container_width=True):
+                    db.rateio_service.excluir_rateio_aprendido(int(ap["id"]))
+                    st.rerun()
 
 
 def render_tab_cards(
@@ -486,7 +1068,6 @@ def render_tab_resumo(
     ].copy()
     df_kpi["saldo"] = df_kpi["credito"] - df_kpi["debito"]
 
-    df_prev_sessao = st.session_state.get("df_previsao_atual")
     try:
         pdf_bytes, indicadores_pdf = gerar_pdf_bytes(
             df_periodo=df_kpi,
@@ -1014,7 +1595,6 @@ def render_tab_previsao(
             )
         return df_in["categoria"].astype(str) + "||" + df_in["subcategoria"].astype(str)
 
-    # Se o método global foi alterado, reseta a base mestre para aplicar o método global
     if metodo_global_sel != "Personalizado (manter por linha)" and st.session_state.get(f"aplicou_global_{metodo_global_key}") != metodo_global_sel:
         st.session_state[regras_mestre_key] = df_regras_base.copy()
         st.session_state[f"aplicou_global_{metodo_global_key}"] = metodo_global_sel
@@ -1023,7 +1603,6 @@ def render_tab_previsao(
         if regras_mestre_key not in st.session_state:
             st.session_state[regras_mestre_key] = df_regras_base.copy()
         else:
-            # Sincroniza novas linhas caso o escopo/janela tenha mudado, preservando edições existentes
             mestre_ant = st.session_state[regras_mestre_key].copy()
             mestre_ant["_k"] = _montar_chave_linha(mestre_ant)
             base_nova = df_regras_base.copy()
@@ -1034,14 +1613,12 @@ def render_tab_previsao(
             base_nova["ajuste_pct"] = base_nova["_k"].map(mapa_adj).fillna(base_nova["ajuste_pct"])
             st.session_state[regras_mestre_key] = base_nova.drop(columns=["_k"]).reset_index(drop=True)
 
-    # Captura edições feitas no editor anterior antes de aplicar o novo filtro
     old_ed_key = st.session_state.get(prev_editor_key_ref)
     if old_ed_key and old_ed_key in st.session_state:
         estado_ed = st.session_state[old_ed_key]
         mestre_atual = st.session_state[regras_mestre_key].copy()
         mestre_atual["_k"] = _montar_chave_linha(mestre_atual)
 
-        # st.data_editor armazena alterações em dict com 'edited_rows' quando key é usada
         if isinstance(estado_ed, dict) and "edited_rows" in estado_ed:
             ult_flt_df = st.session_state.get(f"ult_flt_df_{old_ed_key}")
             if ult_flt_df is not None and not ult_flt_df.empty:
@@ -1136,7 +1713,6 @@ def render_tab_previsao(
         key=editor_key
     )
 
-    # Atualiza a base mestre com o retorno imediato do editor atual
     mestre_pos = st.session_state[regras_mestre_key].copy()
     mestre_pos["_k"] = _montar_chave_linha(mestre_pos)
     edit_pos = df_regras_edit.copy()
@@ -1215,6 +1791,15 @@ def render_tab_previsao(
             use_container_width=True,
             hide_index=True,
         )
+
+    p_ini = prev_inicio.strip()
+    p_fim = prev_fim.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}", p_ini) or not re.fullmatch(r"\d{4}-\d{2}", p_fim):
+        st.error("Informe o início e o fim da previsão no formato AAAA-MM (ex.: 2026-11).")
+    elif hist_inicio > hist_fim:
+        st.error("O mês inicial da base histórica deve ser menor ou igual ao mês final.")
+    elif p_ini > p_fim:
+        st.error("O mês inicial da previsão deve ser menor ou igual ao mês final.")
 
     if st.button("Salvar Premissas e Calcular Previsão", type="primary"):
         if hist_inicio > hist_fim:
